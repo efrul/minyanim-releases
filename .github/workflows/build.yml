@@ -1,0 +1,126 @@
+# Builds the app from its private repository and releases it here, when there is a new number in its VERSION.
+# Nothing of the code is kept here: no cache and no reports, because those of a public repository are open to all.
+# It never runs for a pull request, so that nobody else's change meets the secrets.
+name: Build
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  # Right away, with no wait for the hour: Actions › Build › Run workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  look:
+    name: Look for a new version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+      is-new: ${{ steps.look.outputs.is-new }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: efrul/minyanim
+          # Only reads, and only that repository.
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: VERSION
+          sparse-checkout-cone-mode: false
+
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(tr -d '[:space:]' < VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' | grep -cxF "v$version")" = 0 ]; then
+            is_new=true
+          else
+            is_new=false
+          fi
+          printf 'version=%s\nis-new=%s\n' "$version" "$is_new" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Test, build and sign
+    needs: look
+    if: needs.look.outputs.is-new == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: efrul/minyanim
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK
+        run: |
+          for package in "platforms;android-37.1" "build-tools;36.0.0"; do
+            [ -d "$ANDROID_HOME/${package/;//}" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$package" > /dev/null
+          done
+
+      - name: Build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          MINYANIM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          MINYANIM_KEYSTORE: ${{ runner.temp }}/minyanim.keystore
+        run: |
+          trap 'rm -f "$MINYANIM_KEYSTORE"' EXIT
+          (umask 077 && base64 --decode <<< "$KEYSTORE_BASE64" > "$MINYANIM_KEYSTORE")
+          tools/release/build.sh "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: minyanim
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Release
+    needs: [look, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.look.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: minyanim
+          path: files
+
+      - name: Release
+        run: |
+          [ "$(jq -r .version files/update.json)" = "$VERSION" ]
+          (cd files && jq -r '.files[] | .sha256 + "  " + (.url | split("/") | last)' update.json | sha256sum --check)
+          gh release create "v$VERSION" --target main --latest --title "מניינים $VERSION" \
+            --notes "הזמנים מנדרים פלוס, וכדאי לוודא מול בית הכנסת." files/*.apk files/update.json
+
+      - name: Check that phones can find it
+        run: |
+          for _ in $(seq 20); do
+            found=$(curl -fsSL "https://github.com/$GH_REPO/releases/latest/download/update.json" | jq -r .version || true)
+            if [ "$found" = "$VERSION" ]; then echo "$VERSION is out"; exit 0; fi
+            sleep 6
+          done
+          echo "::error::$VERSION did not come out"
+          exit 1
